@@ -40,6 +40,7 @@ class schema
 protected:
 	root_schema *root_;
 	json default_value_ = nullptr;
+	std::vector<std::pair<std::string, json>> keyword_validations_;
 
 protected:
 	virtual std::shared_ptr<schema> make_for_default_(
@@ -51,13 +52,19 @@ protected:
 		return nullptr;
 	};
 
+	virtual void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const = 0;
+
 public:
 	virtual ~schema() = default;
 
 	schema(root_schema *root)
 	    : root_(root) {}
 
-	virtual void validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const = 0;
+	void validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const
+	{
+		do_validate(ptr, instance, patch, e);
+		apply_keyword_validations(ptr, instance, patch, e);
+	}
 
 	virtual const json &default_value(const json::json_pointer &, const json &, error_handler &) const
 	{
@@ -65,6 +72,23 @@ public:
 	}
 
 	void set_default_value(const json &v) { default_value_ = v; }
+	bool add_keyword_validation(const std::string &keyword, const json &value) {
+		keyword_validations_.push_back({keyword, value}); return true; 
+	}
+	void apply_keyword_validations(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const {
+		if (keyword_validations_.empty()) {
+			return;
+		}
+
+		for (auto &kv : keyword_validations_) {
+			auto validator = root_->find_validator(kv.first);
+			if (validator != nullptr) {
+				(*validator)(kv.second, ptr, instance, patch, e);
+			} else {
+				e.error(ptr, instance, "unknown keyword: " + kv.first);
+			}
+		}
+	}
 
 	static std::shared_ptr<schema> make(json &schema,
 	                                    root_schema *root,
@@ -79,7 +103,7 @@ class schema_ref : public schema
 	std::shared_ptr<schema> target_strong_; // for references to references keep also the shared_ptr because
 	                                        // no one else might use it after resolving
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const final
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const final
 	{
 		auto target = target_.lock();
 
@@ -144,6 +168,7 @@ class root_schema
 	schema_loader loader_;
 	format_checker format_check_;
 	content_checker content_check_;
+	std::map<std::string, keyword_validator> validators_;
 
 	std::shared_ptr<schema> root_;
 
@@ -363,6 +388,19 @@ public:
 
 		sch->second->validate(ptr, instance, patch, e);
 	}
+
+	void register_validator(const std::string &keyword, keyword_validator validate_func)
+	{
+		validators_[keyword] = validate_func;
+	}
+
+	const keyword_validator *find_validator(const std::string &keyword) const
+	{
+		auto it = validators_.find(keyword);
+		if (it == validators_.end())
+			return nullptr;
+		return &it->second;
+	}
 };
 
 } // namespace json_schema
@@ -396,7 +434,7 @@ class logical_not : public schema
 {
 	std::shared_ptr<schema> subschema_;
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const final
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const final
 	{
 		first_error_handler esub;
 		subschema_->validate(ptr, instance, patch, esub);
@@ -547,7 +585,7 @@ class type_schema : public schema
 
 	std::shared_ptr<schema> if_, then_, else_;
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const override final
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const override final
 	{
 		// depending on the type of instance run the type specific validator - if present
 		auto type = type_[static_cast<uint8_t>(instance.type())];
@@ -758,7 +796,7 @@ class string : public schema
 		return len;
 	}
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
 	{
 		if (minLength_.first) {
 			if (utf8_length(instance.get<std::string>()) < minLength_.second) {
@@ -905,7 +943,7 @@ class numeric : public schema
 		return std::fabs(res) > std::fabs(eps);
 	}
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
 	{
 		T value = instance; // conversion of json to value_type
 
@@ -977,7 +1015,7 @@ public:
 
 class null : public schema
 {
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
 	{
 		if (!instance.is_null())
 			e.error(ptr, instance, "expected to be null");
@@ -990,7 +1028,7 @@ public:
 
 class boolean_type : public schema
 {
-	void validate(const json::json_pointer &, const json &, json_patch &, error_handler &) const override {}
+	void do_validate(const json::json_pointer &, const json &, json_patch &, error_handler &) const override {}
 
 public:
 	boolean_type(json &, root_schema *root)
@@ -1000,7 +1038,7 @@ public:
 class boolean : public schema
 {
 	bool true_;
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override
 	{
 		if (!true_) { // false schema
 			// empty array
@@ -1024,7 +1062,7 @@ class required : public schema
 {
 	const std::vector<std::string> required_;
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override final
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &, error_handler &e) const override final
 	{
 		for (auto &r : required_)
 			if (instance.find(r) == instance.end())
@@ -1052,7 +1090,7 @@ class object : public schema
 
 	std::shared_ptr<schema> propertyNames_;
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const override
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const override
 	{
 		if (maxProperties_.first && instance.size() > maxProperties_.second)
 			e.error(ptr, instance, "too many properties");
@@ -1209,7 +1247,7 @@ class array : public schema
 
 	std::shared_ptr<schema> contains_;
 
-	void validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const override
+	void do_validate(const json::json_pointer &ptr, const json &instance, json_patch &patch, error_handler &e) const override
 	{
 		if (maxItems_.first && instance.size() > maxItems_.second)
 			e.error(ptr, instance, "array has too many items");
@@ -1434,7 +1472,11 @@ std::shared_ptr<schema> schema::make(json &schema,
 
 		if (schema.type() == json::value_t::object)
 			for (auto &u : schema.items())
-				root->insert_unknown_keyword(uri, u.key(), u.value()); // insert unknown keywords for later reference
+				if (sch->root_->find_validator(u.key()) != nullptr) {
+					sch->add_keyword_validation(u.key(), u.value());
+				} else {
+					root->insert_unknown_keyword(uri, u.key(), u.value()); // insert unknown keywords for later reference
+				}
 	}
 	return sch;
 }
@@ -1514,6 +1556,11 @@ json json_validator::validate(const json &instance, error_handler &err, const js
 	json_patch patch;
 	root_->validate(ptr, instance, patch, err, initial_uri);
 	return patch;
+}
+
+void json_validator::register_validator(const std::string &keyword, keyword_validator validate_func)
+{
+	root_->register_validator(keyword, std::move(validate_func));
 }
 
 } // namespace json_schema

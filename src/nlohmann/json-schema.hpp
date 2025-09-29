@@ -23,6 +23,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "json-patch.hpp"
+
 #ifdef NLOHMANN_JSON_VERSION_MAJOR
 #	if (NLOHMANN_JSON_VERSION_MAJOR * 10000 + NLOHMANN_JSON_VERSION_MINOR * 100 + NLOHMANN_JSON_VERSION_PATCH) < 30800
 #		error "Please use this library with NLohmann's JSON version 3.8.0 or higher"
@@ -142,6 +144,9 @@ public:
 	virtual void error(const json::json_pointer & /*ptr*/, const json & /*instance*/, const std::string & /*message*/) = 0;
 };
 
+// typedef std::function<void(const json::json_pointer & /*ptr*/, const json & /*instance*/, json_patch & /*patch*/, error_handler & /*err*/)> validator;
+typedef std::function<void(const json & /*keyword_value*/, const json::json_pointer & /*ptr*/, const json & /*instance*/, json_patch & /*patch*/, error_handler & /*err*/)> keyword_validator;
+
 class JSON_SCHEMA_VALIDATOR_API basic_error_handler : public error_handler
 {
 	bool error_{false};
@@ -190,6 +195,8 @@ public:
 
 	// validate a json-document based on the root-schema with a custom error-handler
 	json validate(const json &, error_handler &, const json_uri &initial_uri = json_uri("#")) const;
+
+	void register_validator(const std::string &, keyword_validator);
 };
 
 } // namespace json_schema
